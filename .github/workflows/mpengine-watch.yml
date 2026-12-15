@@ -3,8 +3,6 @@ name: mpengine-watch
 # Daily: fetch Microsoft's current engine, and if its version has not been
 # tested yet, build mpclient (x86 + x64) and scan EICAR. Failure opens an issue.
 on:
-  push:
-    branches: [ci-mpengine-watch]   # TEMP: debugging, remove before merge
   schedule:
     - cron: '0 6 * * *'
   workflow_dispatch:
@@ -59,7 +57,7 @@ jobs:
 
       - name: Build mpclient
         id: build
-        if: steps.seen.outputs.cache-hit != 'true' || inputs.force || github.event_name == 'push'
+        if: steps.seen.outputs.cache-hit != 'true' || inputs.force
         run: make mpclient mpclient_x64
 
       - name: Scan EICAR
