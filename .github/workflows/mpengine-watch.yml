@@ -1,0 +1,96 @@
+name: mpengine-watch
+
+# Daily: fetch Microsoft's current engine, and if its version has not been
+# tested yet, build mpclient (x86 + x64) and scan EICAR. Failure opens an issue.
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Test even if this engine version was already tested'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc-multilib g++-multilib cmake cabextract libimage-exiftool-perl
+
+      - name: Download engines (x86 and x64)
+        run: |
+          mkdir -p engine/x64
+          curl -fsSL -o "$RUNNER_TEMP/mpam-x86.exe" 'https://go.microsoft.com/fwlink/?LinkID=121721&arch=x86'
+          curl -fsSL -o "$RUNNER_TEMP/mpam-x64.exe" 'https://go.microsoft.com/fwlink/?LinkID=121721&arch=x64'
+          (cd engine     && cabextract "$RUNNER_TEMP/mpam-x86.exe")
+          (cd engine/x64 && cabextract "$RUNNER_TEMP/mpam-x64.exe")
+
+      - name: Read engine version
+        id: ver
+        run: |
+          v86=$(exiftool -s3 -ProductVersionNumber engine/mpengine.dll)
+          v64=$(exiftool -s3 -ProductVersionNumber engine/x64/mpengine.dll)
+          echo "x86=$v86 x64=$v64"
+          test -n "$v86" && test -n "$v64"
+          echo "v=${v86}_${v64}" >> "$GITHUB_OUTPUT"
+
+      # A cache hit means this exact engine pair already passed.
+      - name: Was this version already tested OK?
+        id: seen
+        uses: actions/cache/restore@v4
+        with:
+          path: .tested
+          key: mpengine-ok-${{ steps.ver.outputs.v }}
+
+      - name: Build mpclient
+        id: build
+        if: steps.seen.outputs.cache-hit != 'true' || inputs.force
+        run: make mpclient mpclient_x64
+
+      - name: Scan EICAR
+        id: scan
+        if: steps.build.outcome == 'success'
+        run: |
+          printf '%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > eicar.com
+          rc=0
+          ./build/x86/mpclient      eicar.com 2>&1 | tee x86.log || rc=1
+          ./build/x64/mpclient_x64  eicar.com 2>&1 | tee x64.log || rc=1
+          grep -q 'EICAR_Test_File identified' x86.log || { echo '::error::x86 scan failed'; rc=1; }
+          grep -q 'EICAR_Test_File identified' x64.log || { echo '::error::x64 scan failed'; rc=1; }
+          exit $rc
+
+      - name: Remember this version as good
+        if: steps.scan.outcome == 'success'
+        run: mkdir -p .tested && echo "${{ steps.ver.outputs.v }}" > .tested/version
+
+      - name: Save to cache
+        if: steps.scan.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: .tested
+          key: mpengine-ok-${{ steps.ver.outputs.v }}
+
+      - name: Open an issue on failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.ver.outputs.v }}
+        run: |
+          title="mpengine ${V} fails the scan check"
+          if [ -z "$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')" ]; then
+            gh issue create --title "$title" \
+              --body "Automatic check failed for engine \`${V}\`. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          fi
